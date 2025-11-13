@@ -146,7 +146,7 @@ pretrained_models/
 *.pb
 *.onnx
 *.safetensors
-
+doc/
 # 模型分词器
 *.model
 *.vocab

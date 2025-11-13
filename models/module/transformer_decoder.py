@@ -37,7 +37,8 @@ class TransformerDecoder(nn.Module):
 
     def batch_beam_search(self, encoder_outputs, src_masks,
                    beam_size=1, nbest=1, decode_max_len=0,
-                   softmax_smoothing=1.0, length_penalty=0.0, eos_penalty=1.0):
+                   softmax_smoothing=1.0, length_penalty=0.0, eos_penalty=1.0,
+                   return_attention=False):
         B = beam_size
         N, Ti, H = encoder_outputs.size()
         device = encoder_outputs.device
@@ -54,6 +55,9 @@ class TransformerDecoder(nn.Module):
         scores = torch.tensor([0.0] + [-self.INF]*(B-1)).float().to(device)
         scores = scores.repeat(N).view(N*B, 1)
         is_finished = torch.zeros_like(scores)
+        
+        # 用于存储attention权重（如果需要）
+        all_cross_attentions = [] if return_attention else None
 
         # Autoregressive Prediction
         for t in range(maxlen):
@@ -64,13 +68,28 @@ class TransformerDecoder(nn.Module):
                 self.positional_encoding(ys))
 
             i = 0
+            cross_attn_weights = None
             for dec_layer in self.layer_stack:
-                dec_output = dec_layer.forward(
-                    dec_output, encoder_outputs,
-                    tgt_mask, src_mask,
-                    cache=caches[i])
+                if return_attention and i == self.n_layers - 1:
+                    # 在最后一层提取cross-attention权重
+                    dec_output, cross_attn_weights = dec_layer.forward(
+                        dec_output, encoder_outputs,
+                        tgt_mask, src_mask,
+                        cache=caches[i],
+                        return_cross_attention=True)
+                else:
+                    dec_output = dec_layer.forward(
+                        dec_output, encoder_outputs,
+                        tgt_mask, src_mask,
+                        cache=caches[i])
                 caches[i] = dec_output
                 i += 1
+            
+            # 保存cross-attention权重
+            if return_attention and cross_attn_weights is not None:
+                # cross_attn_weights: [N*B, 1, Ti]（解码单个token时）
+                # 取第一个beam的attention（beam_size=1时只有一个）
+                all_cross_attentions.append(cross_attn_weights[:N, 0, :].clone())  # [N, Ti]
 
             dec_output = self.layer_norm_out(dec_output)
 
@@ -135,8 +154,19 @@ class TransformerDecoder(nn.Module):
                 new_hyp = {
                     "yseq": nbest_ys[n, i, 1:nbest_ys_lengths[n, i]]
                 }
+                
+                # 如果需要返回attention权重
+                if return_attention and all_cross_attentions:
+                    # 提取该样本的attention序列
+                    seq_len = nbest_ys_lengths[n, i].item() - 1  # 减去SOS
+                    if seq_len <= len(all_cross_attentions):
+                        # 堆叠所有token的attention: [seq_len, Ti]
+                        sample_attentions = torch.stack([all_cross_attentions[t][n] for t in range(seq_len)], dim=0)
+                        new_hyp["cross_attention"] = sample_attentions
+                
                 n_nbest_hyps.append(new_hyp)
             nbest_hyps.append(n_nbest_hyps)
+        
         return nbest_hyps
 
     def ignored_target_position_is_0(self, padded_targets, ignore_id):
@@ -183,7 +213,7 @@ class DecoderLayer(nn.Module):
         self.mlp = PositionwiseFeedForward(d_model, d_model*4, dropout)
 
     def forward(self, dec_input, enc_output, self_attn_mask, cross_attn_mask,
-                cache=None):
+                cache=None, return_cross_attention=False):
         x = dec_input
         residual = x
         x = self.self_attn_norm(x)
@@ -198,7 +228,10 @@ class DecoderLayer(nn.Module):
 
         residual = x
         x = self.cross_attn_norm(x)
-        x = self.cross_attn(x, enc_output, enc_output, mask=cross_attn_mask)
+        if return_cross_attention:
+            x, cross_attn_weights = self.cross_attn(x, enc_output, enc_output, mask=cross_attn_mask, return_attention=True)
+        else:
+            x = self.cross_attn(x, enc_output, enc_output, mask=cross_attn_mask)
         x = residual + x
 
         residual = x
@@ -208,6 +241,8 @@ class DecoderLayer(nn.Module):
         if cache is not None:
             x = torch.cat([cache, x], dim=1)
 
+        if return_cross_attention:
+            return x, cross_attn_weights
         return x
 
 
@@ -227,7 +262,7 @@ class DecoderMultiHeadAttention(nn.Module):
         self.fc = nn.Linear(n_head * self.d_k, d_model)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, q, k, v, mask=None):
+    def forward(self, q, k, v, mask=None, return_attention=False):
         bs = q.size(0)
 
         q = self.w_qs(q).view(bs, -1, self.n_head, self.d_k)
@@ -240,12 +275,17 @@ class DecoderMultiHeadAttention(nn.Module):
         if mask is not None:
             mask = mask.unsqueeze(1)
 
-        output = self.attention(q, k, v, mask=mask)
+        if return_attention:
+            output, attn_weights = self.attention(q, k, v, mask=mask, return_attention=True)
+        else:
+            output = self.attention(q, k, v, mask=mask)
 
         output = output.transpose(1, 2).contiguous().view(bs, -1, self.d_model)
         output = self.fc(output)
         output = self.dropout(output)
 
+        if return_attention:
+            return output, attn_weights
         return output
 
 
@@ -255,7 +295,7 @@ class DecoderScaledDotProductAttention(nn.Module):
         self.temperature = temperature
         self.INF = float("inf")
 
-    def forward(self, q, k, v, mask=None):
+    def forward(self, q, k, v, mask=None, return_attention=False):
         attn = torch.matmul(q, k.transpose(2, 3)) / self.temperature
         if mask is not None:
             mask = mask.eq(0)
@@ -263,7 +303,13 @@ class DecoderScaledDotProductAttention(nn.Module):
             attn = torch.softmax(attn, dim=-1).masked_fill(mask, 0.0)
         else:
             attn = torch.softmax(attn, dim=-1)
+        
         output = torch.matmul(attn, v)
+        
+        if return_attention:
+            # 平均所有head的attention权重: [bs, num_heads, tgt_len, src_len] -> [bs, tgt_len, src_len]
+            attn_avg = attn.mean(dim=1)
+            return output, attn_avg
         return output
 
 

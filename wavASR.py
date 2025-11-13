@@ -373,6 +373,21 @@ parser.add_argument(
          f'默认值: {CHECKPOINT_FILE}'
 )
 
+# ----------------------------------------------------------------------------
+# 时间戳相关参数
+# ----------------------------------------------------------------------------
+parser.add_argument(
+    "--return_timestamps",
+    action='store_true',
+    help='启用词级时间戳输出（基于Cross-Attention权重）'
+)
+
+parser.add_argument(
+    "--output_json",
+    action='store_true',
+    help='以JSON格式输出结果（包含时间戳信息）'
+)
+
 
 # ============================================================================
 # 辅助函数：时间戳解析
@@ -595,6 +610,7 @@ def main(args):
             "use_gpu": args.use_gpu,
             "beam_size": args.beam_size,
             "decode_max_len": args.decode_max_len,
+            "return_timestamps": args.return_timestamps,  # 新增 store_true
             
             # AED模型专用参数
             "nbest": args.nbest,
@@ -616,7 +632,7 @@ def main(args):
             batch_wav_path,
             decode_config
         )
-
+        print("results:",results)
         # 步骤7: 输出识别结果并更新检查点
         for j, result in enumerate(results):
             filename, time_info = batch_info[j]
@@ -626,10 +642,46 @@ def main(args):
             if time_info:
                 hour, minute, second, speaker = time_info
                 formatted_time = format_time(hour, minute, second)
-                formatted_output = f"{formatted_time} {speaker}:{text}"
+                
+                # 如果输出JSON格式
+                if args.output_json:
+                    output_data = {
+                        'time': formatted_time,
+                        'speaker': speaker,
+                        'text': text,
+                        'uttid': result['uttid'],
+                        'rtf': result.get('rtf', '0.0')
+                    }
+                    
+                    # 添加时间戳信息（如果有）
+                    if 'timestamp' in result:
+                        output_data['timestamp'] = result['timestamp']
+                        output_data['tokens'] = result.get('tokens', [])
+                    
+                    formatted_output = json.dumps(output_data, ensure_ascii=False)
+                else:
+                    # 普通文本格式
+                    formatted_output = f"{formatted_time} {speaker}:{text}"
+                    
+                    # 如果有时间戳，可以选择性显示（调试用）
+                    if 'timestamp' in result and args.return_timestamps:
+                        # 简单展示：显示token数量
+                        num_tokens = len(result.get('tokens', []))
+                        formatted_output += f" [{num_tokens} tokens]"
             else:
-                # 如果文件名格式不匹配，使用原始格式
-                formatted_output = f"{result['uttid']}\t{text}"
+                # 如果文件名格式不匹配
+                if args.output_json:
+                    output_data = {
+                        'uttid': result['uttid'],
+                        'text': text,
+                        'rtf': result.get('rtf', '0.0')
+                    }
+                    if 'timestamp' in result:
+                        output_data['timestamp'] = result['timestamp']
+                        output_data['tokens'] = result.get('tokens', [])
+                    formatted_output = json.dumps(output_data, ensure_ascii=False)
+                else:
+                    formatted_output = f"{result['uttid']}\t{text}"
             
             # 打印到控制台
             print(formatted_output)

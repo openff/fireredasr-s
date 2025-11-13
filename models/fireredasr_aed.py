@@ -26,10 +26,12 @@ class FireRedAsrAed(torch.nn.Module):
 
     def transcribe(self, padded_input, input_lengths,
                    beam_size=1, nbest=1, decode_max_len=0,
-                   softmax_smoothing=1.0, length_penalty=0.0, eos_penalty=1.0):
+                   softmax_smoothing=1.0, length_penalty=0.0, eos_penalty=1.0,
+                   return_attention=False):
         enc_outputs, _, enc_mask = self.encoder(padded_input, input_lengths)
         nbest_hyps = self.decoder.batch_beam_search(
             enc_outputs, enc_mask,
             beam_size, nbest, decode_max_len,
-            softmax_smoothing, length_penalty, eos_penalty)
+            softmax_smoothing, length_penalty, eos_penalty,
+            return_attention=return_attention)
         return nbest_hyps
