@@ -40,18 +40,20 @@ class TransformerDecoder(nn.Module):
                    softmax_smoothing=1.0, length_penalty=0.0, eos_penalty=1.0,
                    return_attention=False):
         B = beam_size
-        N, Ti, H = encoder_outputs.size()
+        N, Ti, H = encoder_outputs.size()  # N:批次大小, Ti:序列长度, H:特征维度
         device = encoder_outputs.device
         maxlen = decode_max_len if decode_max_len > 0 else Ti
         assert eos_penalty > 0.0 and eos_penalty <= 1.0
 
-        # Init
+        # 将编码器输出扩展B倍（每个样本维护B个beam）
         encoder_outputs = encoder_outputs.unsqueeze(1).repeat(1, B, 1, 1).view(N*B, Ti, H)
         src_mask = src_masks.unsqueeze(1).repeat(1, B, 1, 1).view(N*B, -1, Ti)
+        # 初始化解码序列（从SOS开始）
         ys = torch.ones(N*B, 1).fill_(self.sos_id).long().to(device)
         caches: List[Optional[Tensor]] = []
         for _ in range(self.n_layers):
             caches.append(None)
+        # 初始化分数：第一个beam为0，其余为-∞
         scores = torch.tensor([0.0] + [-self.INF]*(B-1)).float().to(device)
         scores = scores.repeat(N).view(N*B, 1)
         is_finished = torch.zeros_like(scores)
@@ -59,16 +61,18 @@ class TransformerDecoder(nn.Module):
         # 用于存储attention权重（如果需要）
         all_cross_attentions = [] if return_attention else None
 
-        # Autoregressive Prediction
+        # Autoregressive Prediction 自回归解码循环
         for t in range(maxlen):
+            #- 创建下三角mask，防止看到未来token
             tgt_mask = self.ignored_target_position_is_0(ys, self.pad_id)
-
+            #1. 计算当前解码输出
             dec_output = self.dropout(
                 self.tgt_word_emb(ys) * self.scale +
                 self.positional_encoding(ys))
 
             i = 0
             cross_attn_weights = None
+            #- 通过多层DecoderLayer处理
             for dec_layer in self.layer_stack:
                 if return_attention and i == self.n_layers - 1:
                     # 在最后一层提取cross-attention权重
@@ -92,17 +96,19 @@ class TransformerDecoder(nn.Module):
                 all_cross_attentions.append(cross_attn_weights[:N, 0, :].clone())  # [N, Ti]
 
             dec_output = self.layer_norm_out(dec_output)
-
+            #3. 计算下一个token的概率分布
             t_logit = self.tgt_word_prj(dec_output[:, -1])
             t_scores = F.log_softmax(t_logit / softmax_smoothing, dim=-1)
-
+            
             if eos_penalty != 1.0:
-                t_scores[:, self.eos_id] *= eos_penalty
+                t_scores[:, self.eos_id] *= eos_penalty# EOS惩罚，降低EOS token的得分
 
+            # 4. 束搜索：选择top-B候选
             t_topB_scores, t_topB_ys = torch.topk(t_scores, k=B, dim=1)
             t_topB_scores = self.set_finished_beam_score_to_zero(t_topB_scores, is_finished)
             t_topB_ys = self.set_finished_beam_y_to_eos(t_topB_ys, is_finished)
 
+            # 5. 累积分数并剪枝
             # Accumulated
             scores = scores + t_topB_scores
 
@@ -115,6 +121,7 @@ class TransformerDecoder(nn.Module):
             stride = B * torch.arange(N).view(N, 1).repeat(1, B).view(N*B).to(device)
             topB_row_number_in_ys = topB_row_number_in_each_B_rows_of_ys.long() + stride.long()
 
+            # 6. 更新序列和状态
             # Update ys
             ys = ys[topB_row_number_in_ys]
             t_ys = torch.gather(t_topB_ys.view(N, B*B), dim=1, index=topB_score_ids).view(N*B, 1)
@@ -137,8 +144,10 @@ class TransformerDecoder(nn.Module):
         ys = ys.view(N, B, -1)
         ys_lengths = self.get_ys_lengths(ys)
         if length_penalty > 0.0:
+            #长度惩罚
             penalty = torch.pow((5+ys_lengths.float())/(5.0+1), length_penalty)
             scores /= penalty
+        # 7. 选择最佳候选beam_size个结果
         nbest_scores, nbest_ids = torch.topk(scores, k=int(nbest), dim=1)
         nbest_scores = -1.0 * nbest_scores
         index = nbest_ids + B * torch.arange(N).view(N, 1).to(device).long()

@@ -10,6 +10,8 @@ import argparse
 import glob
 import os
 import sys
+import time
+import wave
 
 # 添加路径以支持相对导入
 try:
@@ -89,6 +91,16 @@ parser.add_argument(
     help='识别结果输出文件路径（可选）\n'
          '格式: uttid<TAB>识别文本\n'
          '如不指定，仅在控制台输出'
+)
+
+parser.add_argument(
+    "--enable_timing", 
+    type=int, 
+    default=1,
+    help='是否启用推理耗时统计功能\n'
+         '  - 1: 启用（默认）\n'
+         '  - 0: 禁用\n'
+         '默认值: 1'
 )
 
 # ----------------------------------------------------------------------------
@@ -245,6 +257,9 @@ def main(args):
     Args:
         args: 命令行参数对象
     """
+    # 开始全局计时
+    global_start_time = time.time() if args.enable_timing else None
+    
     # 步骤1: 获取所有待识别的音频文件信息
     # wavs 是一个列表，每个元素是 (uttid, wav_path) 元组
     wavs = get_wav_info(args)
@@ -259,6 +274,7 @@ def main(args):
     # 步骤4: 批量处理音频文件
     batch_uttid = []      # 当前批次的音频ID列表
     batch_wav_path = []   # 当前批次的音频文件路径列表
+    total_inference_time = 0.0  # 累计推理时间
     
     for i, wav in enumerate(wavs):
         uttid, wav_path = wav
@@ -293,12 +309,37 @@ def main(args):
         
         # 调用模型进行语音识别
         # 返回格式: [{"uttid": "xxx", "text": "识别文本", ...}, ...]
-        results = model.transcribe(
-            batch_uttid,
-            batch_wav_path,
-            decode_config
-        )
-        print(results)
+        # 开始计时
+        for i in range(1):
+            start_time = time.time() if args.enable_timing else None
+            
+            results = model.transcribe(
+                batch_uttid,
+                batch_wav_path,
+                decode_config
+            )
+            
+            # 结束计时并计算耗时
+            if args.enable_timing:
+                end_time = time.time()
+                inference_time = end_time - start_time
+                total_inference_time += inference_time  # 累计推理时间
+                
+                # 计算音频总时长
+                total_audio_duration = sum(get_audio_duration(wav) for wav in batch_wav_path)
+                
+                # 输出推理耗时信息
+                print(f"\n===== 推理耗时统计 =====")
+                print(f"批次大小: {len(batch_uttid)} 个音频文件")
+                print(f"总推理时间: {inference_time:.4f} 秒")
+                print(f"平均每个音频: {inference_time/len(batch_uttid):.4f} 秒")
+                if total_audio_duration > 0:
+                    print(f"实时率(RTF): {inference_time/total_audio_duration:.4f}")
+                else:
+                    print("无法计算实时率(RTF): 音频时长获取失败")
+                print("========================\n")
+            
+            print(results)
         # 步骤5: 输出识别结果
         for result in results:
             # 打印到控制台（完整的结果字典）
@@ -311,6 +352,29 @@ def main(args):
         # 清空当前批次，准备处理下一批
         batch_uttid = []
         batch_wav_path = []
+    
+    # 结束全局计时并输出总耗时统计
+    if args.enable_timing:
+        global_end_time = time.time()
+        total_time = global_end_time - global_start_time
+        
+        # 计算所有音频的总时长
+        all_audio_duration = sum(get_audio_duration(wav_path) for _, wav_path in wavs)
+        
+        print(f"\n===== 总体耗时统计 =====")
+        print(f"处理音频总数: {len(wavs)} 个")
+        print(f"总处理时间: {total_time:.4f} 秒")
+        print(f"纯推理时间: {total_inference_time:.4f} 秒")
+        print(f"其他操作时间: {total_time - total_inference_time:.4f} 秒")
+        if all_audio_duration > 0:
+            print(f"总体实时率(RTF): {total_inference_time/all_audio_duration:.4f}")
+        else:
+            print("无法计算总体实时率(RTF): 音频时长获取失败")
+        print("========================\n")
+    
+    # 关闭输出文件
+    if fout is not None:
+        fout.close()
 
 
 # ============================================================================
@@ -379,6 +443,36 @@ def get_wav_info(args):
     print(f"#wavs={len(wavs)}")
     
     return wavs
+
+
+# ============================================================================
+# 辅助函数：获取音频时长
+# ============================================================================
+def get_audio_duration(wav_path):
+    """
+    获取音频文件的时长（秒）
+    
+    Args:
+        wav_path: 音频文件的完整路径
+        
+    Returns:
+        duration: 音频文件的时长（秒）
+        
+    Raises:
+        wave.Error: 如果文件格式不支持或文件损坏
+    """
+    try:
+        with wave.open(wav_path, 'r') as f:
+            # 获取音频帧数
+            frames = f.getnframes()
+            # 获取采样率
+            sample_rate = f.getframerate()
+            # 计算时长 (帧数 / 采样率)
+            duration = frames / sample_rate
+            return duration
+    except wave.Error as e:
+        print(f"Error reading audio file {wav_path}: {e}")
+        return 0.0 # 返回0表示无法获取时长
 
 
 # ============================================================================

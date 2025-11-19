@@ -10,13 +10,13 @@ class ConformerEncoder(nn.Module):
         super().__init__()
         self.odim = d_model
 
-        self.input_preprocessor = Conv2dSubsampling(idim, d_model)
-        self.positional_encoding = RelPositionalEncoding(d_model)
-        self.dropout = nn.Dropout(residual_dropout)
+        self.input_preprocessor = Conv2dSubsampling(idim, d_model) #卷积下采样
+        self.positional_encoding = RelPositionalEncoding(d_model) #位置编码
+        self.dropout = nn.Dropout(residual_dropout) #残差 dropout
 
         self.layer_stack = nn.ModuleList()
         for l in range(n_layers):
-            block = RelPosEmbConformerBlock(d_model, n_head,
+            block = RelPosEmbConformerBlock(d_model, n_head, #多层Conformer块
                         residual_dropout,
                         dropout_rate, kernel_size)
             self.layer_stack.append(block)
@@ -26,13 +26,14 @@ class ConformerEncoder(nn.Module):
             padded_input = F.pad(padded_input,
                 (0, 0, 0, self.input_preprocessor.context - 1), 'constant', 0.0)
         src_mask = self.padding_position_is_0(padded_input, input_lengths)
-
+        # 1. 输入预处理（卷积下采样） 下采样：通过卷积层降低时间分辨率，减少计算量
         embed_output, input_lengths, src_mask = self.input_preprocessor(padded_input, src_mask)
         enc_output = self.dropout(embed_output)
-
+        # 2. 位置编码
         pos_emb = self.dropout(self.positional_encoding(embed_output))
 
-        enc_outputs = []
+        enc_outputs = [] 
+        # 3. 通过多层Conformer块 特征提取：通过多层Conformer块提取高级语音特征
         for enc_layer in self.layer_stack:
             enc_output = enc_layer(enc_output, pos_emb, slf_attn_mask=src_mask,
                                    pad_mask=src_mask)
@@ -54,13 +55,13 @@ class RelPosEmbConformerBlock(nn.Module):
                  residual_dropout=0.1,
                  dropout_rate=0.1, kernel_size=33):
         super().__init__()
-        self.ffn1 = ConformerFeedForward(d_model, dropout_rate)
+        self.ffn1 = ConformerFeedForward(d_model, dropout_rate) #前馈神经网络
         self.mhsa = RelPosMultiHeadAttention(n_head, d_model,
-                                             residual_dropout)
+                                             residual_dropout) #多头自注意力
         self.conv = ConformerConvolution(d_model, kernel_size,
-                                         dropout_rate)
-        self.ffn2 = ConformerFeedForward(d_model, dropout_rate)
-        self.layer_norm = nn.LayerNorm(d_model)
+                                         dropout_rate)#卷积层
+        self.ffn2 = ConformerFeedForward(d_model, dropout_rate)#前馈神经网络
+        self.layer_norm = nn.LayerNorm(d_model)#层归一化
 
     def forward(self, x, pos_emb, slf_attn_mask=None, pad_mask=None):
         out = 0.5 * x + 0.5 * self.ffn1(x)
@@ -93,11 +94,12 @@ class Conv2dSubsampling(nn.Module):
         self.context = left_context + 1 + right_context  # 7
 
     def forward(self, x, x_mask):
-        x = x.unsqueeze(1)
-        x = self.conv(x)
+        #将时间分辨率降低4倍
+        x = x.unsqueeze(1)  # [N, T, D] -> [N, 1, T, D]
+        x = self.conv(x)    # 两层卷积，每层步长为2
         N, C, T, D = x.size()
         x = self.out(x.transpose(1, 2).contiguous().view(N, T, C * D))
-        mask = x_mask[:, :, :-2:2][:, :, :-2:2]
+        mask = x_mask[:, :, :-2:2][:, :, :-2:2] # 调整mask以匹配下采样
         input_lengths = mask[:, -1, :].sum(dim=-1)
         return x, input_lengths, mask
 
@@ -121,6 +123,7 @@ class RelPositionalEncoding(torch.nn.Module):
         self.register_buffer('pe', pe)
 
     def forward(self, x):
+        #位置编码 同时考虑正向和反向位置信息
         # Tmax = 2 * max_len - 1
         Tmax, T = self.pe.size(1), x.size(1)
         pos_emb = self.pe[:, Tmax // 2 - T + 1 : Tmax // 2 + T].clone().detach()

@@ -26,12 +26,12 @@ python fireredasr/wavASR.py \
     --output transcription_results.txt \
     --batch_size 1 \
     "$@"
+rm -f transcription_checkpoint.json test_timestamp_result.jsonl &&    \
 python fireredasr/speech2text.py \
-    --wav_dir /data/8T/modle/audio-text/out6.wav  \
+    --wav_path /data/8T/modle/audio-text/grds-60s.wav  \
     --asr_type llm \
-    --model_dir /data/8T/modle/FireRedASR-LLM-L
+    --model_dir /data/8T/modle/FireRedASR-LLM-L \
     --use_gpu 1 \
-    --output transcription_results.txt \
     --batch_size 1 \
     --beam_size 3 
     "$@"    
